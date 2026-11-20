@@ -1,0 +1,11 @@
+.venv-smoke/
+.venv/
+__pycache__/
+*.py[cod]
+.cache/
+LDC_supervised/data/
+LDC_supervised/weights/
+LDC_supervised/logs/
+weights/
+logs/
+smoke_artifacts/

@@ -1,0 +1,8 @@
+# Install torch and torchvision together using the lab's approved CUDA wheel source.
+torch>=2.6,<3
+torchvision>=0.21,<1
+timm>=1.0,<2
+numpy>=1.26,<3
+scipy>=1.11,<2
+Pillow>=10,<14
+tqdm>=4.66,<5

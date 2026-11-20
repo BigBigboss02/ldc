@@ -8,6 +8,8 @@ from utils.toolkit import tensor2numpy, accuracy
 from scipy.spatial.distance import cdist
 import torch.nn.functional as F
 import os
+import random
+from pathlib import Path
 
 EPSILON = 1e-8
 batch_size = 64
@@ -57,13 +59,109 @@ class BaseLearner(object):
             self._reduce_exemplar(data_manager, per_class)
             self._construct_exemplar(data_manager, per_class)
 
+    @staticmethod
+    def _checkpoint_value(value):
+        """Use CPU tensors and primitives supported by torch.load(weights_only=True)."""
+        if isinstance(value, torch.Tensor):
+            return value.detach().cpu().clone()
+        if isinstance(value, dict):
+            return {key: BaseLearner._checkpoint_value(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return type(value)(BaseLearner._checkpoint_value(item) for item in value)
+        if isinstance(value, (torch.device, Path)):
+            return str(value)
+        if isinstance(value, np.generic):
+            return value.item()
+        return value
+
     def save_checkpoint(self, filename):
-        self._network.cpu()
-        save_dict = {
-            "tasks": self._cur_task,
-            "model_state_dict": self._network.state_dict(),
+        """Save a completed task without moving the live network off its device.
+
+        Optimizer states are retained for inspection; continuation starts the next
+        task with its new optimizer, rather than resuming an interrupted epoch.
+        """
+        network = self._network.module if isinstance(self._network, nn.DataParallel) else self._network
+        numpy_rng = np.random.get_state()
+        rng_state = {
+            "python": random.getstate(),
+            "numpy": (numpy_rng[0], numpy_rng[1].tolist(), numpy_rng[2], numpy_rng[3], numpy_rng[4]),
+            "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
         }
-        torch.save(save_dict, "{}_{}.pkl".format(filename, self._cur_task))
+        prototypes = getattr(self, "_protos", [])
+        projector = getattr(self, "projector", None)
+        save_dict = {
+            "format_version": 2,
+            "boundary": "after_task",
+            "tasks": self._cur_task,
+            "known_classes": self._known_classes,
+            "total_classes": self._total_classes,
+            "model_state_dict": network.state_dict(),
+            "config": self.args,
+            "prototypes": torch.stack(prototypes) if len(prototypes) else None,
+            "projector_state_dict": projector.state_dict() if projector is not None else None,
+            "rng_state": rng_state,
+        }
+        for name in ("optimizer", "scheduler", "projector_optimizer"):
+            state = getattr(self, "_" + name, None)
+            save_dict[name + "_state_dict"] = state.state_dict() if state is not None else None
+        manager = getattr(self, "data_manager", None)
+        if manager is not None:
+            save_dict["class_order"] = list(map(int, manager._class_order))
+        checkpoint = Path("{}_{}.pkl".format(filename, self._cur_task))
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        temporary = checkpoint.with_suffix(checkpoint.suffix + ".tmp")
+        try:
+            torch.save(self._checkpoint_value(save_dict), temporary)
+            os.replace(temporary, checkpoint)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+
+    def load_checkpoint(self, filename, restore_rng=False, restore_counters=False):
+        """Load a task checkpoint after expanding the classifier to its saved size.
+
+        Legacy weight-only checkpoints are supported. Full v2 checkpoints also
+        restore prototypes and the projector, avoiding a second compensation step.
+        """
+        payload = torch.load(filename, map_location="cpu", weights_only=True)
+        saved_config = payload.get("config", {})
+        for key in ("dataset", "convnet_type", "cosine", "seed", "init_cls", "increment", "LDC", "SDC", "ADC", "NCM"):
+            if key in saved_config and key in self.args and saved_config[key] != self.args[key]:
+                raise ValueError("Checkpoint configuration differs for {}: {} != {}".format(
+                    key, saved_config[key], self.args[key]))
+        manager = getattr(self, "data_manager", None)
+        if manager is not None and "class_order" in payload:
+            if list(manager._class_order) != payload["class_order"]:
+                raise ValueError("Checkpoint class order differs from the current dataset")
+        network = self._network.module if isinstance(self._network, nn.DataParallel) else self._network
+        network.load_state_dict(payload["model_state_dict"], strict=True)
+        self._network.to(self._device)
+        if payload.get("prototypes") is not None:
+            self._protos = list(payload["prototypes"].to(self._device).unbind())
+        if payload.get("projector_state_dict") is not None:
+            state = payload["projector_state_dict"]
+            weight = state["weight"]
+            self.projector = nn.Linear(weight.shape[1], weight.shape[0], bias="bias" in state).to(self._device)
+            self.projector.load_state_dict(state, strict=True)
+            self.projector.eval()
+        if restore_counters:
+            self._cur_task = payload["tasks"]
+            self._known_classes = payload.get("known_classes", self._total_classes)
+            self._total_classes = payload.get("total_classes", self._total_classes)
+            self._old_network = network.copy().freeze().to(self._device)
+        if restore_rng and "rng_state" in payload:
+            rng = payload["rng_state"]
+            random.setstate(rng["python"])
+            state = rng["numpy"]
+            np.random.set_state((state[0], np.asarray(state[1], dtype=np.uint32), state[2], state[3], state[4]))
+            torch.set_rng_state(rng["torch"].cpu())
+            if torch.cuda.is_available() and rng["cuda"]:
+                if len(rng["cuda"]) == torch.cuda.device_count():
+                    torch.cuda.set_rng_state_all([state.cpu() for state in rng["cuda"]])
+                else:
+                    logging.warning("CUDA device count changed; saved CUDA RNG states were not restored")
+        return payload
 
     def after_task(self):
         pass
@@ -74,7 +172,7 @@ class BaseLearner(object):
         ret["grouped"] = grouped
         ret["top1"] = grouped["total"]
         ret["top{}".format(self.topk)] = np.around(
-            (y_pred.T == np.tile(y_true, (self.topk, 1))).sum() * 100 / len(y_true),
+            (y_pred[:, :self.topk] == y_true[:, None]).any(axis=1).mean() * 100,
             decimals=2,
         )
 
@@ -104,7 +202,7 @@ class BaseLearner(object):
         dists = cdist(class_means_, vectors, "sqeuclidean")  # [nb_classes, N]
         scores = dists.T  # [N, nb_classes], choose the one with the smallest distance
 
-        return np.argsort(scores, axis=1)[:, :1], y_true  # [N, topk]
+        return np.argsort(scores, axis=1)[:, :min(self.topk, scores.shape[1])], y_true  # [N, topk]
 
     def incremental_train(self):
         pass
@@ -139,7 +237,7 @@ class BaseLearner(object):
             with torch.no_grad():
                 outputs = self._network(inputs)["logits"]
             predicts = torch.topk(
-                outputs, k=self.topk, dim=1, largest=True, sorted=True
+                outputs, k=min(self.topk, outputs.shape[1]), dim=1, largest=True, sorted=True
             )[
                 1
             ]  # [bs, topk]
@@ -149,6 +247,7 @@ class BaseLearner(object):
         return np.concatenate(y_pred), np.concatenate(y_true)  # [N, topk]
         
     
+    @torch.no_grad()
     def _extract_vectors_adv(self, loader, old=False):
         self._network.eval()
         if old:
@@ -173,6 +272,7 @@ class BaseLearner(object):
         return np.concatenate(vectors), np.concatenate(targets)
 
 
+    @torch.no_grad()
     def _extract_vectors(self, loader_, old=False):
         self._network.eval()
         if old:
