@@ -1,0 +1,29 @@
+# Local data, weights, and generated evaluation files
+/data/
+/outputs/
+/results/
+/checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.npy
+*.npz
+*.csv
+*.zip
+*.tar
+*.tar.gz
+*.log
+*.tmp
+*.part
+
+# Local environments and Python caches
+.venv/
+venv/
+.env
+.env.*
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+Thumbs.db
