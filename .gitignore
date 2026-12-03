@@ -9,3 +9,6 @@ LDC_supervised/logs/
 weights/
 logs/
 smoke_artifacts/
+
+/outputs/reproduction/
+/.venv-gpu/

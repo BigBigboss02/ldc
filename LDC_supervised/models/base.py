@@ -74,7 +74,7 @@ class BaseLearner(object):
             return value.item()
         return value
 
-    def save_checkpoint(self, filename):
+    def save_checkpoint(self, filename, *, extra_state=None):
         """Save a completed task without moving the live network off its device.
 
         Optimizer states are retained for inspection; continuation starts the next
@@ -108,6 +108,10 @@ class BaseLearner(object):
         manager = getattr(self, "data_manager", None)
         if manager is not None:
             save_dict["class_order"] = list(map(int, manager._class_order))
+        if getattr(self, "_task_result", None) is not None:
+            save_dict["task_result"] = self._task_result
+        if extra_state is not None:
+            save_dict.update(extra_state)
         checkpoint = Path("{}_{}.pkl".format(filename, self._cur_task))
         checkpoint.parent.mkdir(parents=True, exist_ok=True)
         temporary = checkpoint.with_suffix(checkpoint.suffix + ".tmp")
@@ -126,6 +130,11 @@ class BaseLearner(object):
         """
         payload = torch.load(filename, map_location="cpu", weights_only=True)
         saved_config = payload.get("config", {})
+        fingerprint = self.args.get("reproduction_fingerprint")
+        if fingerprint is not None and saved_config.get("reproduction_fingerprint") != fingerprint:
+            raise ValueError(f"Checkpoint reproduction fingerprint differs: {filename}")
+        if saved_config.get("ldc_source_anchored", False) != self.args.get("ldc_source_anchored", False):
+            raise ValueError(f"Checkpoint configuration differs for ldc_source_anchored: {filename}")
         for key in ("dataset", "convnet_type", "cosine", "seed", "init_cls", "increment", "LDC", "SDC", "ADC", "NCM"):
             if key in saved_config and key in self.args and saved_config[key] != self.args[key]:
                 raise ValueError("Checkpoint configuration differs for {}: {} != {}".format(
@@ -295,4 +304,3 @@ class BaseLearner(object):
             targets2.append(_targets)
 
         return np.concatenate(vectors2), np.concatenate(targets2)
-    

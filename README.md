@@ -9,7 +9,11 @@ This is the official repository for the paper:
 
 Local training fixes, Linux setup, and verification are documented in
 [LDC_supervised/README.md](LDC_supervised/README.md) and the
-[post-fix smoke-test report](POST_FIX_SMOKE_TEST_REPORT.md).
+[post-fix smoke-test report](documents/POST_FIX_SMOKE_TEST_REPORT.md).
+
+The [supervised CIFAR-100 reproduction suite](documents/REPRODUCTION_PROTOCOL.md)
+covers the three LwF comparisons in Table 1, with launch, resume, and analysis commands.
+It also includes a [matched source-anchored LDC comparison](documents/REPRODUCTION_PROTOCOL.md#source-anchored-ldc-comparison).
 
 # Citation
 If you like our work, please cite our [paper]([https://arxiv.org/](https://arxiv.org/abs/2407.08536)):

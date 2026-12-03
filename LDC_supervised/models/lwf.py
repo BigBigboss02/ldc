@@ -1,7 +1,9 @@
 import logging
+import math
 import numpy as np
 import torch
 from pathlib import Path
+from scipy.spatial.distance import cdist
 from torch import nn
 from tqdm import tqdm
 from torch import optim
@@ -17,7 +19,6 @@ from utils.attack import Attack
 init_epoch = 200
 init_lr = 0.1
 init_milestones = [60, 120, 160]
-init_lr_decay = 0.1
 init_weight_decay = 0.0005
 
 # cifar100
@@ -43,6 +44,12 @@ class LwF(BaseLearner):
         self.epochs = int(args.get("epochs", epochs))
         self.ldc_epochs = int(args.get("ldc_epochs", 20))
         self.batch_size = int(args.get("batch_size", batch_size))
+        self.momentum = args.get("momentum", 0.9)
+        self.init_weight_decay = args.get("init_weight_decay", init_weight_decay)
+        self.weight_decay = args.get("weight_decay", weight_decay)
+        self.lr_decay = args.get("lr_decay", lrate_decay)
+        self.distill_temperature = args.get("distill_temperature", T)
+        self.distill_weight = args.get("distill_weight", lamda)
         self.num_workers = int(args.get("num_workers", num_workers))
         self.prototype_num_workers = int(args.get("prototype_num_workers", 0))
         self.persistent_workers = bool(args.get("persistent_workers", False))
@@ -52,6 +59,7 @@ class LwF(BaseLearner):
             raise ValueError("Worker counts must be nonnegative")
         self._optimizer = self._scheduler = self._projector_optimizer = None
         self._loaded_checkpoint = False
+        self._task_result = None
         if self.args["cosine"]:
             if self.args["dataset"] == "cub200" or self.args["dataset"] == "cars":
                 self._network = CosineIncrementalNet(args, True)
@@ -141,15 +149,27 @@ class LwF(BaseLearner):
         checkpoint = Path("{}_{}.pkl".format(self._checkpoint_prefix(), self._cur_task))
         resume = bool(self.args.get("resume", False)) and checkpoint.is_file()
         self._loaded_checkpoint = False
+        self._task_result = None
         if resume:
             payload = self.load_checkpoint(checkpoint, restore_rng=True)
             if payload.get("tasks") != self._cur_task:
                 raise ValueError("Checkpoint task index does not match its filename")
+            if self.args.get("reproduction_metrics"):
+                if (payload.get("boundary") != "after_task" or
+                        payload.get("format_version") != 2 or
+                        payload.get("class_order") != self.data_manager._class_order or
+                        payload.get("known_classes") != self._total_classes or
+                        payload.get("total_classes") != self._total_classes):
+                    raise ValueError(f"Invalid reproduction task boundary: {checkpoint}")
+                self._task_result = payload.get("task_result")
+                self._validate_task_result(self._task_result)
             if payload.get("format_version", 1) >= 2:
                 prototypes = payload.get("prototypes")
                 expected = (self._total_classes, self.feature_dim)
                 if prototypes is None or tuple(prototypes.shape) != expected:
                     raise ValueError("Completed task checkpoint must contain prototypes of shape {}".format(expected))
+                if self.args.get("reproduction_metrics") and not torch.isfinite(prototypes).all().item():
+                    raise ValueError(f"Non-finite reproduction prototypes: {checkpoint}")
                 # A complete boundary checkpoint already contains compensated prototypes.
                 self._loaded_checkpoint = True
                 logging.info("Restored completed task %s from %s", self._cur_task, checkpoint)
@@ -160,8 +180,10 @@ class LwF(BaseLearner):
             if hasattr(self._network, "module"):
                 self._network_module_ptr = self._network.module
             if not resume:
-                optimizer = optim.SGD(self._network.parameters(), momentum=0.9, lr=self.args.get("init_lr", init_lr), weight_decay=init_weight_decay)
-                scheduler = optim.lr_scheduler.MultiStepLR(optimizer=optimizer, milestones=self.args.get("init_milestones", init_milestones), gamma=init_lr_decay)
+                optimizer = optim.SGD(self._network.parameters(), momentum=self.momentum,
+                                      lr=self.args.get("init_lr", init_lr), weight_decay=self.init_weight_decay)
+                scheduler = optim.lr_scheduler.MultiStepLR(optimizer=optimizer,
+                    milestones=self.args.get("init_milestones", init_milestones), gamma=self.lr_decay)
                 self._optimizer, self._scheduler = optimizer, scheduler
                 self._init_train(train_loader, test_loader, optimizer, scheduler)
             self._build_protos()
@@ -172,29 +194,22 @@ class LwF(BaseLearner):
             if self._old_network is not None:
                 self._old_network.to(self._device)
             if not resume:
-                optimizer = optim.SGD(self._network.parameters(), lr=self.args.get("lrate", lrate), momentum=0.9, weight_decay=weight_decay)
-                scheduler = optim.lr_scheduler.MultiStepLR(optimizer=optimizer, milestones=self.args.get("milestones", milestones), gamma=lrate_decay)
+                optimizer = optim.SGD(self._network.parameters(), lr=self.args.get("lrate", lrate),
+                                      momentum=self.momentum, weight_decay=self.weight_decay)
+                scheduler = optim.lr_scheduler.MultiStepLR(optimizer=optimizer,
+                    milestones=self.args.get("milestones", milestones), gamma=self.lr_decay)
                 self._optimizer, self._scheduler = optimizer, scheduler
                 self._update_representation(train_loader, test_loader, optimizer, scheduler)
-            self._build_protos()                
-                    
-                    
+            self._build_protos()
+
             # Semantic Drift Compensation (https://arxiv.org/abs/2004.00440) [CVPR 2020]
             if self.args["SDC"]:
-                emb_old = self._extract_vectors(train_loader, old=True)[0]
-                emb = self._extract_vectors(train_loader)[0]
-                MU = np.asarray(torch.stack(self._protos[:self._known_classes]).cpu())
-                gap = self.displacement(emb_old, emb, MU, self.args["sigma"])
+                self._fit_sdc(train_loader)
 
-                MU += gap
-                self._protos[:self._known_classes] = torch.tensor(MU).to(self._device)
-                
-                
             # Learnable Drift Compensation (https://arxiv.org/abs/2407.08536) [ECCV 2024]
             if self.args["LDC"]:
                 self._fit_ldc(train_loader)
-                     
-                        
+
             # Adversarial Drift Compensation (https://arxiv.org/abs/2405.19074) [CVPR 2024]
             if self.args["ADC"]:
                 print("Using ADC")
@@ -248,13 +263,25 @@ class LwF(BaseLearner):
                     self._protos[class_idx] = torch.tensor(MU).squeeze(0).to(self._device)
 
 
+    def _validate_task_result(self, row):
+        if (not isinstance(row, dict) or row.get("task") != self._cur_task + 1 or
+                row.get("seen_classes") != self._total_classes or
+                not 0 <= row.get("ncm_top1", math.nan) <= row.get("ncm_top5", math.nan) <= 100 or
+                not math.isfinite(row.get("duration_seconds", math.nan)) or
+                not row["duration_seconds"] >= 0):
+            raise ValueError(f"Invalid NCM metrics for completed task {self._cur_task + 1}")
+
     def _fit_ldc(self, train_loader):
+        self._fit_ldc_projector(train_loader, self._old_network)
+        self._project_old_prototypes(self._protos)
+
+    def _fit_ldc_projector(self, train_loader, reference_network):
         logging.info("Using LDC for %s epochs", self.ldc_epochs)
         self._network.eval()
-        self._old_network.eval()
+        reference_network.eval()
         # Clear training gradients so only projector gradients exist during fitting.
         self._network.zero_grad(set_to_none=True)
-        self._old_network.zero_grad(set_to_none=True)
+        reference_network.zero_grad(set_to_none=True)
         self.projector = nn.Linear(self.feature_dim, self.feature_dim, bias=False).to(self._device)
         optimizer = optim.Adam(self.projector.parameters(), lr=self.args.get("ldc_lr", 0.001))
         self._projector_optimizer = optimizer
@@ -262,32 +289,52 @@ class LwF(BaseLearner):
             for _, inputs, _ in train_loader:
                 inputs = inputs.to(self._device)
                 with torch.no_grad():
-                    feats_old = self._old_network(inputs)["features"]
-                    feats_new = self._network(inputs)["features"]
-                loss = F.mse_loss(self.projector(feats_old), feats_new)
+                    reference_features = reference_network(inputs)["features"]
+                    current_features = self._network(inputs)["features"]
+                loss = F.mse_loss(self.projector(reference_features), current_features)
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 optimizer.step()
-        with torch.no_grad():
-            for cls_index in range(self._known_classes):
-                self._protos[cls_index] = self.projector(self._protos[cls_index]).detach()
+            if self.args.get("reproduction_metrics"):
+                logging.info("LDC task %s, epoch %s/%s", self._cur_task, epoch + 1, self.ldc_epochs)
 
-    # SDC for the prototypes
+    @torch.no_grad()
+    def _project_old_prototypes(self, reference_prototypes):
+        for cls_index in range(self._known_classes):
+            self._protos[cls_index] = self.projector(reference_prototypes[cls_index])
+
+    @torch.no_grad()
+    def _fit_sdc(self, train_loader):
+        logging.info("Using SDC on task %s", self._cur_task)
+        self._network.eval()
+        self._old_network.eval()
+        network = self._network.module if isinstance(self._network, nn.DataParallel) else self._network
+        previous, current = [], []
+        # Keep each image and random augmentation aligned across feature spaces.
+        for _, inputs, _ in train_loader:
+            inputs = inputs.to(self._device)
+            previous.append(tensor2numpy(self._old_network.extract_vector(inputs)))
+            current.append(tensor2numpy(network.extract_vector(inputs)))
+        prototypes = torch.stack(self._protos[:self._known_classes])
+        gap = self.displacement(np.concatenate(previous), np.concatenate(current),
+                                prototypes.cpu().numpy(), self.args["sigma"])
+        self._protos[:self._known_classes] = list((prototypes + prototypes.new_tensor(gap)).unbind())
+
     def displacement(self, Y1, Y2, embedding_old, sigma):
-        DY = (Y2 - Y1)
-        distance = np.sum((np.tile(Y1[None, :, :], [embedding_old.shape[0], 1, 1])-np.tile(embedding_old[:, None, :], [1, Y1.shape[0], 1]))**2, axis=2)
-        W = np.exp(-distance/(2*sigma ** 2)) +1e-5
-        #print(W) # 1e-5
-        W_norm = W/np.tile(np.sum(W, axis=1)[:, None], [1, W.shape[1]])
-        displacement = np.sum(np.tile(W_norm[:, :, None], [1, 1, DY.shape[1]])*np.tile(DY[None, :, :], [W.shape[0], 1, 1]), axis=1)
-        return displacement
+        distances = cdist(embedding_old, Y1, "sqeuclidean")
+        weights = np.exp(-distances / (2 * sigma ** 2)) + 1e-5
+        weights /= weights.sum(axis=1, keepdims=True)
+        return weights @ (Y2 - Y1)
+
+    def _prototype_loader(self, class_idx):
+        dataset = self.data_manager.get_dataset(
+            np.arange(class_idx, class_idx + 1), source="train", mode="test", shot=self.shot
+        )
+        return self._loader(dataset, prototype=True)
 
     def _build_protos(self):
         for class_idx in range(self._known_classes, self._total_classes):
-            data, targets, idx_dataset = self.data_manager.get_dataset(np.arange(class_idx, class_idx+1), source='train',
-                                                                mode='test', shot=self.shot, ret_data=True)
-            idx_loader = self._loader(idx_dataset, prototype=True)
-            vectors, _ = self._extract_vectors(idx_loader)
+            vectors, _ = self._extract_vectors(self._prototype_loader(class_idx))
             class_mean = np.mean(vectors, axis=0) # vectors.mean(0)
             self._protos.append(torch.tensor(class_mean).to(self._device))
 
@@ -354,10 +401,10 @@ class LwF(BaseLearner):
                 loss_kd = _KD_loss(
                     logits[:, : self._known_classes],
                     self._old_network(inputs)["logits"],
-                    T,
+                    self.distill_temperature,
                 )
 
-                loss = lamda * loss_kd + loss_clf
+                loss = self.distill_weight * loss_kd + loss_clf
 
                 optimizer.zero_grad()
                 loss.backward()

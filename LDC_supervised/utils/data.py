@@ -41,6 +41,7 @@ class iCIFAR10(iData):
 
 class iCIFAR100(iData):
     use_path = False
+    data_root = "./data"
     train_trsf = [
         transforms.RandomCrop(32, padding=4),
         transforms.RandomHorizontalFlip(),
@@ -57,8 +58,8 @@ class iCIFAR100(iData):
     class_order = np.arange(100).tolist()
 
     def download_data(self):
-        train_dataset = datasets.cifar.CIFAR100("./data", train=True, download=True)
-        test_dataset = datasets.cifar.CIFAR100("./data", train=False, download=True)
+        train_dataset = datasets.cifar.CIFAR100(self.data_root, train=True, download=True)
+        test_dataset = datasets.cifar.CIFAR100(self.data_root, train=False, download=True)
         self.train_data, self.train_targets = train_dataset.data, np.array(
             train_dataset.targets
         )
@@ -236,4 +237,3 @@ class iCARS(iData):
         # self.test_targets = torch.load("data/test_targets.pkl")
 
         print('Dataset done')
-        

@@ -7,9 +7,9 @@ from utils.data import iCIFAR10, iCIFAR100, iImageNet100, iTinyImageNet200, iCUB
 
 
 class DataManager(object):
-    def __init__(self, dataset_name, shuffle, seed, init_cls, increment):
+    def __init__(self, dataset_name, shuffle, seed, init_cls, increment, data_root=None):
         self.dataset_name = dataset_name
-        self._setup_data(dataset_name, shuffle, seed)
+        self._setup_data(dataset_name, shuffle, seed, data_root)
         assert init_cls <= len(self._class_order), "No enough classes."
         self._increments = [init_cls]
         while sum(self._increments) + increment < len(self._class_order):
@@ -138,8 +138,12 @@ class DataManager(object):
             train_data, train_targets, trsf, self.use_path
         ), DummyDataset(val_data, val_targets, trsf, self.use_path)
 
-    def _setup_data(self, dataset_name, shuffle, seed):
+    def _setup_data(self, dataset_name, shuffle, seed, data_root=None):
         idata = _get_idata(dataset_name)
+        if data_root is not None:
+            if dataset_name != "cifar100":
+                raise ValueError("data_root is supported for CIFAR-100")
+            idata.data_root = data_root
         idata.download_data()
 
         # Data
