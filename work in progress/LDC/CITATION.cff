@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the accompanying report."
+title: "LDC V3"
+type: software
+authors:
+  - family-names: Lebron
+    given-names: Manuel
+  - family-names: Gao
+    given-names: Zhuangfei
+  - family-names: Jebeli
+    given-names: Melika
+preferred-citation:
+  type: report
+  title: "Prototype-Based Test-Time Adaptation with Learnable Drift Compensation"
+  authors:
+    - family-names: Lebron
+      given-names: Manuel
+    - family-names: Gao
+      given-names: Zhuangfei
+    - family-names: Jebeli
+      given-names: Melika
+  institution:
+    name: Carleton University
+  year: 2026
