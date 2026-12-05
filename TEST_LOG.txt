@@ -1,0 +1,11 @@
+Plasticity_10_raw_primary_l0_s101_485515b5d36f noise 0.0
+Plasticity_10_raw_primary_l1_s101_40ee8f3eedd9 noise 0.0
+Exact_10_raw_primary_l0_s101_4d4b85636224 noise 0.0
+Exact_10_raw_primary_l1_s101_863db2ec9bbe noise 0.0
+Cancellation_10_raw_primary_l0_s101_1004217f27d4 noise 0.0
+Cancellation_10_raw_primary_l1_s101_417cbc63bab9 noise 0.0
+Stability_10_raw_primary_l0_s101_a12dece02ab3 noise 0.0
+Stability_10_raw_primary_l1_s101_665358cc8769 noise 0.0
+Scale_10_raw_primary_l0_s101_7853ea097e52 noise 0.0
+Scale_10_raw_primary_l1_s101_5bbafb5f0b55 noise 0.0
+PASS: shared trajectory, prototype immutability, interpolation, isometry, all five synthetic jobs and aggregation.
