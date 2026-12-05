@@ -1,0 +1,6 @@
+# Install the correct CUDA-specific torch/torchvision wheels separately if needed.
+torch>=2.2,<3
+torchvision>=0.17,<1
+numpy>=1.24,<3
+Pillow>=9
+matplotlib>=3.7

@@ -1,0 +1,11 @@
+# Optional, only to generate a new local ImageNet-C-style pilot in cccgen.
+imagecorruptions==1.1.2
+setuptools<81
+numpy<2
+scipy<1.13
+scikit-image
+opencv-python
+numba
+Pillow
+torch
+torchvision

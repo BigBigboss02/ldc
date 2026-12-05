@@ -1,4 +1,0 @@
-# Matched PyTorch and torchvision pair verified for the portable release.
-torch==2.6.0
-torchvision==0.21.0
-numpy==1.26.4
